@@ -121,7 +121,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('amp.' + k, JSON.stringify(v)); } catch {} },
 };
 
-let ctx, stream, nodes, raf, wakeLock, rec, finalText = '';
+let ctx, stream, nodes, raf, wakeLock, rec, finalText = '', sCtx, sStream, sPre, sTrack;
 let eqGains = store.get('eq', PRESETS.voix.slice());
 
 // --- interface de l'égaliseur
@@ -164,6 +164,7 @@ function applyParams() {
   store.set('voice', voice); store.set('amb', amb);
   store.set('nsMode', $('ns').value); store.set('rate', +$('rate').value);
   ['hp', 'comp'].forEach(k => store.set(k, $(k).checked));
+  sPre?.gain.setTargetAtTime(Math.pow(10, sens / 20), sCtx.currentTime, 0.05);
   if (!nodes) return;
   const t = ctx.currentTime;
   nodes.gain.gain.setTargetAtTime(Math.pow(10, vol / 20), t, 0.05);
@@ -197,7 +198,8 @@ const DN_DELAY = { leger: 992, fort: 1530 };   // retard de chaque IA, en échan
 const RATIOS = [1.5, 2.2, 3];   // compression par bande : graves, médiums, aigus
 
 // nettoyage neuronal de la voix (RNNoise = léger, GTCRN = reconstruction plus poussée)
-async function denoiser(mode) {
+async function denoiser(mode, c) {
+  const ctx = c;
   const V = await import('./vendor/index.js');
   if (mode === 'leger') {
     const wasmBinary = await V.loadRnnoise({ url: 'vendor/rnnoise.wasm', simdUrl: 'vendor/rnnoise_simd.wasm' });
@@ -209,18 +211,22 @@ async function denoiser(mode) {
   return new V.GtcrnWorkletNode(ctx, { wasmBinary, maxChannels: 1 });
 }
 
+function openMic(browserNs) {
+  const dev = $('mic').value;
+  return navigator.mediaDevices.getUserMedia({ audio: {
+    deviceId: dev ? { exact: dev } : undefined,
+    echoCancellation: false,          // sinon Android ajoute du délai
+    autoGainControl: false,
+    noiseSuppression: browserNs,
+    channelCount: 1,
+  }});
+}
+
 async function start() {
   synthStop();
   $('err').textContent = '';
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("Micro inaccessible : la page doit être ouverte en HTTPS dans Chrome.");
-  const dev = $('mic').value;
-  stream = await navigator.mediaDevices.getUserMedia({ audio: {
-    deviceId: dev ? { exact: dev } : undefined,
-    echoCancellation: false,          // sinon Android passe en mode « appel » et ajoute du délai
-    autoGainControl: false,
-    noiseSuppression: $('ns').value === 'nav',
-    channelCount: 1,
-  }});
+  stream = await openMic($('ns').value === 'nav');
   ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
   await ctx.resume();
 
@@ -230,7 +236,7 @@ async function start() {
   const mode = $('ns').value;
   if (mode === 'leger' || mode === 'fort') {
     try {
-      const dn = await denoiser(mode);
+      const dn = await denoiser(mode, ctx);
       src.connect(dn);
       // « autres sons » = son d'origine, retardé du temps de calcul de l'IA (mesuré), moins la voix isolée
       const dry = new DelayNode(ctx, { delayTime: DN_DELAY[mode] / 48000, maxDelayTime: 0.1 });
@@ -320,13 +326,34 @@ function synthStop() {
   if (!rec) return;
   const r = rec; rec = null; r.onend = null; try { r.stop(); } catch {}
   speechSynthesis.cancel();
+  sStream?.getTracks().forEach(t => t.stop()); sCtx?.close(); sCtx = sStream = sPre = sTrack = null;
   $('tts').classList.remove('on'); $('tts').textContent = 'Activer la voix de synthèse';
 }
-function synthStart() {
+// Alimente la reconnaissance avec le micro choisi (celui du téléphone), amplifié et nettoyé,
+// au lieu du micro qu'Android impose. Les Chrome qui ne le permettent pas ignorent cette piste.
+async function synthFeed() {
+  try {
+    sStream = await openMic(false);
+    sCtx = new AudioContext({ sampleRate: 48000 }); await sCtx.resume();
+    sPre = new GainNode(sCtx, { gain: Math.pow(10, +$('sens').value / 20) });
+    let n = sCtx.createMediaStreamSource(sStream).connect(sPre);
+    const mode = $('ns').value;
+    if (mode === 'leger' || mode === 'fort') { try { n = n.connect(await denoiser(mode, sCtx)); } catch {} }
+    const comp = new DynamicsCompressorNode(sCtx, { threshold: -40, knee: 20, ratio: 4, attack: 0.005, release: 0.2 });
+    const dest = sCtx.createMediaStreamDestination();
+    n.connect(new BiquadFilterNode(sCtx, { type: 'highpass', frequency: 120 })).connect(comp).connect(dest);
+    sTrack = dest.stream.getAudioTracks()[0];
+  } catch { sTrack = null; }
+}
+const recStart = () => { try { sTrack ? rec.start(sTrack) : rec.start(); } catch (e) { if (e.name !== 'InvalidStateError') $('err').textContent = 'Reconnaissance vocale : ' + e.message; } };
+
+async function synthStart() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR || !window.speechSynthesis) { $('err').textContent = "La voix de synthèse n'est pas disponible dans ce navigateur (utilise Chrome)."; return; }
   if (ctx) stop();
   $('err').textContent = ''; finalText = '';
+  $('tts').classList.add('on'); $('tts').textContent = 'Arrêter la voix de synthèse';
+  await synthFeed();
   rec = new SR(); rec.lang = 'fr-FR'; rec.continuous = true; rec.interimResults = true;
   // lecture au fil de l'eau : les mots sont dits dès qu'ils s'affichent, sans attendre la fin de la phrase.
   // Le dernier mot d'un texte provisoire est retenu, car c'est celui que la reconnaissance corrige le plus.
@@ -349,19 +376,21 @@ function synthStart() {
   };
   rec.onstart = () => { if (!finalText) $('cap').textContent = "J'écoute…"; };
   rec.onerror = e => {
+    if (e.error === 'audio-capture' && sTrack) {   // micro déjà pris : on rend la main à la reconnaissance seule
+      sStream?.getTracks().forEach(t => t.stop()); sCtx?.close(); sCtx = sStream = sPre = sTrack = null; return;
+    }
     if (!/no-speech|aborted|not-allowed|service-not-allowed|network/.test(e.error)) $('err').textContent = 'Reconnaissance vocale : erreur « ' + e.error + ' ».';
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { synthStop(); $('err').textContent = 'Accès au micro refusé pour la reconnaissance vocale.'; }
     else if (e.error === 'network') { synthStop(); $('err').textContent = 'La reconnaissance vocale a besoin d\'une connexion internet.'; }
   };
-  rec.onend = () => { if (rec) try { rec.start(); } catch {} };   // Chrome s'arrête après chaque silence : on relance
+  rec.onend = () => { if (rec) recStart(); };   // Chrome s'arrête après chaque silence : on relance
   // phrase de contrôle : si tu ne l'entends pas, c'est la voix de synthèse du téléphone qui manque
   const hello = new SpeechSynthesisUtterance('Voix de synthèse activée'); hello.lang = 'fr-FR';
   hello.onerror = e => { $('err').textContent = 'Voix de synthèse : erreur « ' + e.error + ' ».'; };
   speechSynthesis.cancel(); speechSynthesis.speak(hello);
-  try { rec.start(); } catch (e) { $('err').textContent = 'Reconnaissance vocale : ' + e.message; }
-  $('tts').classList.add('on'); $('tts').textContent = 'Arrêter la voix de synthèse';
+  recStart();
 }
-$('tts').addEventListener('click', () => rec ? synthStop() : synthStart());
+$('tts').addEventListener('click', () => (rec || sCtx) ? synthStop() : synthStart());
 
 async function restart() { stop(); try { await start(); } catch (e) { fail(e); } }
 function fail(e) {
