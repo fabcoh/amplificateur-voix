@@ -1,0 +1,1 @@
+Les fichiers de ce dossier viennent du paquet npm @sapphi-red/web-noise-suppressor 0.4.2 (licence MIT).

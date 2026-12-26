@@ -26,6 +26,9 @@
   #bar { height:100%; width:0; background:var(--ok); transition:width .06s linear; }
   #info { color:var(--mut); font-size:14px; margin-top:8px; min-height:20px; }
   #err { color:var(--bad); font-size:15px; }
+  .alt { width:100%; padding:14px; font-size:17px; font-weight:600; border:1px solid var(--acc); border-radius:10px; background:#0e141b; color:var(--fg); }
+  .alt.on { background:var(--acc); color:#04121f; }
+  #cap { font-size:24px; line-height:1.35; min-height:0; margin-top:10px; }
   small { color:var(--mut); display:block; margin-top:6px; }
   .eq { display:grid; grid-template-columns:repeat(6,1fr); gap:4px; text-align:center; font-size:12px; color:var(--mut); }
   .eq input { writing-mode:vertical-lr; direction:rtl; width:36px; height:120px; margin:0 auto; }
@@ -45,8 +48,14 @@
 
   <div class="card">
     <label>Volume <b id="volV">+6 dB</b></label>
-    <input id="vol" type="range" min="0" max="30" step="1" value="6">
+    <input id="vol" type="range" min="0" max="30" step="0.5" value="6">
     <small>Monte progressivement. Un limiteur empêche les pics, mais un volume fort prolongé reste risqué pour l'oreille.</small>
+  </div>
+
+  <div class="card">
+    <label>Douceur <b id="softV">4</b></label>
+    <input id="soft" type="range" min="0" max="10" step="1" value="4">
+    <small>Adoucit les sons agressifs (sifflantes, vaisselle, froissements) sans baisser la voix.</small>
   </div>
 
   <div class="card">
@@ -61,9 +70,25 @@
   </div>
 
   <div class="card">
-    <div class="row"><span>Réduction du bruit ambiant</span><input id="ns" type="checkbox" checked></div>
+    <label>Nettoyage de la voix</label>
+    <select id="ns">
+      <option value="fort">Fort : la voix est reconstruite par IA</option>
+      <option value="leger">Léger : bruit de fond retiré par IA</option>
+      <option value="nav">Basique : filtre du navigateur</option>
+      <option value="off">Désactivé</option>
+    </select>
+    <small>Si le son hache ou se coupe en mode Fort, passe en Léger.</small>
     <div class="row" style="margin-top:12px"><span>Couper les graves (vent, moteurs)</span><input id="hp" type="checkbox" checked></div>
     <div class="row" style="margin-top:12px"><span>Niveler les voix faibles / fortes</span><input id="comp" type="checkbox" checked></div>
+  </div>
+
+  <div class="card">
+    <label>Voix de synthèse (expérimental)</label>
+    <button id="tts" class="alt">Activer la voix de synthèse</button>
+    <div id="cap"></div>
+    <label style="margin-top:10px">Vitesse de lecture <b id="rateV">1.1</b></label>
+    <input id="rate" type="range" min="0.7" max="1.6" step="0.1" value="1.1">
+    <small>La parole est transcrite puis relue par une voix artificielle très nette, avec le texte affiché. Délai de 1 à 3 secondes, connexion internet nécessaire, et l'amplification directe se coupe pendant ce mode.</small>
   </div>
 
   <div class="card">
@@ -86,7 +111,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('amp.' + k, JSON.stringify(v)); } catch {} },
 };
 
-let ctx, stream, nodes, raf, wakeLock;
+let ctx, stream, nodes, raf, wakeLock, rec, finalText = '';
 let eqGains = store.get('eq', PRESETS.voix.slice());
 
 // --- interface de l'égaliseur
@@ -108,24 +133,32 @@ $('presets').addEventListener('click', e => {
 });
 
 $('vol').value = store.get('vol', 6);
-['ns', 'hp', 'comp'].forEach(k => $(k).checked = store.get(k, true));
+['hp', 'comp'].forEach(k => $(k).checked = store.get(k, true));
+$('ns').value = store.get('nsMode', 'fort');
+$('soft').value = store.get('soft', 4);
+$('rate').value = store.get('rate', 1.1);
 
 function applyParams() {
   const vol = +$('vol').value;
-  $('volV').textContent = '+' + vol + ' dB';
-  store.set('vol', vol); store.set('eq', eqGains);
-  ['ns', 'hp', 'comp'].forEach(k => store.set(k, $(k).checked));
+  const soft = +$('soft').value;
+  $('volV').textContent = '+' + vol + ' dB'; $('softV').textContent = soft; $('rateV').textContent = $('rate').value;
+  store.set('vol', vol); store.set('eq', eqGains); store.set('soft', soft);
+  store.set('nsMode', $('ns').value); store.set('rate', +$('rate').value);
+  ['hp', 'comp'].forEach(k => store.set(k, $(k).checked));
   if (!nodes) return;
   const t = ctx.currentTime;
   nodes.gain.gain.setTargetAtTime(Math.pow(10, vol / 20), t, 0.05);
   nodes.eq.forEach((n, i) => n.gain.setTargetAtTime(eqGains[i], t, 0.05));
   nodes.hp.frequency.setTargetAtTime($('hp').checked ? 150 : 20, t, 0.05);
-  nodes.comp.ratio.setTargetAtTime($('comp').checked ? 3 : 1, t, 0.05);
+  nodes.comps.forEach((c, i) => c.ratio.setTargetAtTime($('comp').checked ? RATIOS[i] : 1, t, 0.05));
+  nodes.shelf.gain.setTargetAtTime(-1.5 * soft, t, 0.05);
+  nodes.lp.frequency.setTargetAtTime(12000 - 500 * soft, t, 0.05);
 }
-$('vol').addEventListener('input', applyParams);
+['vol', 'soft', 'rate'].forEach(k => $(k).addEventListener('input', applyParams));
 $('hp').addEventListener('change', applyParams);
 $('comp').addEventListener('change', applyParams);
 $('ns').addEventListener('change', () => { applyParams(); if (ctx) restart(); });
+$('rate').addEventListener('change', applyParams);
 $('mic').addEventListener('change', () => { if (ctx) restart(); });
 
 async function listMics() {
@@ -136,7 +169,23 @@ async function listMics() {
   sel.value = cur;
 }
 
+const RATIOS = [1.5, 2.2, 3];   // compression par bande : graves, médiums, aigus
+
+// nettoyage neuronal de la voix (RNNoise = léger, GTCRN = reconstruction plus poussée)
+async function denoiser(mode) {
+  const V = await import('./vendor/index.js');
+  if (mode === 'leger') {
+    const wasmBinary = await V.loadRnnoise({ url: 'vendor/rnnoise.wasm', simdUrl: 'vendor/rnnoise_simd.wasm' });
+    await ctx.audioWorklet.addModule('vendor/rnnoiseWorklet.js');
+    return new V.RnnoiseWorkletNode(ctx, { wasmBinary, maxChannels: 1 });
+  }
+  const wasmBinary = await V.loadGtcrn({ url: 'vendor/gtcrn.wasm' });
+  await ctx.audioWorklet.addModule('vendor/gtcrnWorklet.js');
+  return new V.GtcrnWorkletNode(ctx, { wasmBinary, maxChannels: 1 });
+}
+
 async function start() {
+  synthStop();
   $('err').textContent = '';
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("Micro inaccessible : la page doit être ouverte en HTTPS dans Chrome.");
   const dev = $('mic').value;
@@ -144,31 +193,54 @@ async function start() {
     deviceId: dev ? { exact: dev } : undefined,
     echoCancellation: false,          // sinon Android passe en mode « appel » et ajoute du délai
     autoGainControl: false,
-    noiseSuppression: $('ns').checked,
+    noiseSuppression: $('ns').value === 'nav',
     channelCount: 1,
   }});
-  ctx = new AudioContext({ latencyHint: 'interactive' });
+  ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
   await ctx.resume();
 
   const src = ctx.createMediaStreamSource(stream);
+  let n = src;
+  const mode = $('ns').value;
+  if (mode === 'leger' || mode === 'fort') {
+    try { const dn = await denoiser(mode); n = src.connect(dn); }
+    catch (e) { $('err').textContent = "Nettoyage par IA indisponible (" + e.message + ") : le son n'est pas nettoyé."; }
+  }
+  const bq = (type, frequency) => new BiquadFilterNode(ctx, { type, frequency, Q: 0.707 });
   const hp = new BiquadFilterNode(ctx, { type: 'highpass', frequency: 150, Q: 0.7 });
   const eq = FREQS.map(f => new BiquadFilterNode(ctx, { type: 'peaking', frequency: f, Q: 1.1, gain: 0 }));
-  // compresseur : remonte les voix faibles sans faire exploser les voix fortes
-  const comp = new DynamicsCompressorNode(ctx, { threshold: -35, knee: 20, ratio: 3, attack: 0.005, release: 0.15 });
+  n = n.connect(hp);
+  eq.forEach(e => n = n.connect(e));
+
+  // compression sur 3 bandes, comme une aide auditive : chaque zone de fréquences est
+  // nivelée séparément, donc un bruit grave fort n'écrase plus les consonnes aiguës
+  const shelf = new BiquadFilterNode(ctx, { type: 'highshelf', frequency: 4500, gain: 0 });
+  const split = [
+    [bq('lowpass', 700), bq('lowpass', 700)],
+    [bq('highpass', 700), bq('highpass', 700), bq('lowpass', 3000), bq('lowpass', 3000)],
+    [bq('highpass', 3000), bq('highpass', 3000)],
+  ];
+  const comps = split.map((chain, i) => {
+    let x = n; chain.forEach(f => x = x.connect(f));
+    const c = new DynamicsCompressorNode(ctx, { threshold: -45, knee: 30, ratio: RATIOS[i], attack: 0.01, release: 0.25 });
+    x.connect(c).connect(shelf);
+    return c;
+  });
+  const lp = bq('lowpass', 10000);
   const gain = new GainNode(ctx, { gain: 1 });
-  // limiteur de sécurité : plafonne la sortie quel que soit le réglage
-  const limiter = new DynamicsCompressorNode(ctx, { threshold: -6, knee: 0, ratio: 20, attack: 0.001, release: 0.08 });
-  // plafond absolu : écrêtage doux, la sortie ne dépasse jamais 0,9 de la pleine échelle
+  // limiteur de sécurité, à action progressive pour rester doux
+  const limiter = new DynamicsCompressorNode(ctx, { threshold: -10, knee: 8, ratio: 12, attack: 0.003, release: 0.25 });
+  // plafond absolu : transparent sous 0,5 puis arrondi, la sortie ne dépasse jamais 0,85
   const curve = new Float32Array(2049);
-  for (let i = 0; i < 2049; i++) { const x = i / 1024 - 1; curve[i] = 0.9 * Math.tanh(1.5 * x) / Math.tanh(1.5); }
+  for (let i = 0; i < 2049; i++) {
+    const x = i / 1024 - 1, a = Math.abs(x);
+    curve[i] = Math.sign(x) * (a <= 0.5 ? a : 0.5 + 0.4 * Math.tanh((a - 0.5) / 0.4));
+  }
   const ceiling = new WaveShaperNode(ctx, { curve, oversample: '2x' });
   const analyser = new AnalyserNode(ctx, { fftSize: 1024 });
-
-  let n = src.connect(hp);
-  eq.forEach(e => n = n.connect(e));
-  n.connect(comp).connect(gain).connect(limiter).connect(ceiling).connect(ctx.destination);
+  shelf.connect(lp).connect(gain).connect(limiter).connect(ceiling).connect(ctx.destination);
   ceiling.connect(analyser);
-  nodes = { hp, eq, comp, gain, limiter, analyser };
+  nodes = { hp, eq, comps, shelf, lp, gain, limiter, analyser };
   applyParams();
 
   $('go').textContent = 'Arrêter'; $('go').classList.add('on');
@@ -204,6 +276,41 @@ function stop() {
   $('bar').style.width = '0';
   $('info').textContent = "À l'arrêt.";
 }
+// --- voix de synthèse : reconnaissance de la parole, puis relecture par une voix artificielle
+function synthStop() {
+  if (!rec) return;
+  const r = rec; rec = null; r.onend = null; try { r.stop(); } catch {}
+  speechSynthesis.cancel();
+  $('tts').classList.remove('on'); $('tts').textContent = 'Activer la voix de synthèse';
+}
+function synthStart() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR || !window.speechSynthesis) { $('err').textContent = "La voix de synthèse n'est pas disponible dans ce navigateur (utilise Chrome)."; return; }
+  if (ctx) stop();
+  $('err').textContent = ''; finalText = '';
+  rec = new SR(); rec.lang = 'fr-FR'; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = e => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const txt = e.results[i][0].transcript;
+      if (e.results[i].isFinal) {
+        finalText = (finalText + ' ' + txt).slice(-300);
+        const u = new SpeechSynthesisUtterance(txt); u.lang = 'fr-FR'; u.rate = +$('rate').value;
+        speechSynthesis.speak(u);
+      } else interim += txt;
+    }
+    $('cap').textContent = (finalText + ' ' + interim).trim();
+  };
+  rec.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { synthStop(); $('err').textContent = 'Accès au micro refusé pour la reconnaissance vocale.'; }
+    else if (e.error === 'network') { synthStop(); $('err').textContent = 'La reconnaissance vocale a besoin d\'une connexion internet.'; }
+  };
+  rec.onend = () => { if (rec) try { rec.start(); } catch {} };   // Chrome s'arrête après chaque silence : on relance
+  rec.start();
+  $('tts').classList.add('on'); $('tts').textContent = 'Arrêter la voix de synthèse';
+}
+$('tts').addEventListener('click', () => rec ? synthStop() : synthStart());
+
 async function restart() { stop(); try { await start(); } catch (e) { fail(e); } }
 function fail(e) {
   stop();
