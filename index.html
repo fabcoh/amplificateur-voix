@@ -95,7 +95,7 @@
     <div id="cap"></div>
     <label style="margin-top:10px">Vitesse de lecture <b id="rateV">1.1</b></label>
     <input id="rate" type="range" min="0.7" max="1.6" step="0.1" value="1.1">
-    <small>La parole est transcrite puis relue par une voix artificielle très nette, avec le texte affiché. Délai de 1 à 3 secondes, connexion internet nécessaire, et l'amplification directe se coupe pendant ce mode.</small>
+    <small>La parole est transcrite puis relue par une voix artificielle très nette, avec le texte affiché. Les mots sont lus au fur et à mesure qu'ils s'affichent. Connexion internet nécessaire, et l'amplification directe se coupe pendant ce mode.</small>
   </div>
 
   <div class="card">
@@ -328,15 +328,22 @@ function synthStart() {
   if (ctx) stop();
   $('err').textContent = ''; finalText = '';
   rec = new SR(); rec.lang = 'fr-FR'; rec.continuous = true; rec.interimResults = true;
+  // lecture au fil de l'eau : les mots sont dits dès qu'ils s'affichent, sans attendre la fin de la phrase.
+  // Le dernier mot d'un texte provisoire est retenu, car c'est celui que la reconnaissance corrige le plus.
+  const spoken = {};
   rec.onresult = e => {
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
-      const txt = e.results[i][0].transcript;
-      if (e.results[i].isFinal) {
-        finalText = (finalText + ' ' + txt).slice(-300);
-        const u = new SpeechSynthesisUtterance(txt); u.lang = 'fr-FR'; u.rate = +$('rate').value;
+      const txt = e.results[i][0].transcript, fin = e.results[i].isFinal;
+      const words = txt.trim().split(/\s+/).filter(Boolean);
+      const done = spoken[i] || 0;
+      const pending = words.slice(done, fin ? words.length : Math.max(done, words.length - 1));
+      if (pending.length && (fin || !speechSynthesis.speaking || pending.length >= 3)) {
+        const u = new SpeechSynthesisUtterance(pending.join(' ')); u.lang = 'fr-FR'; u.rate = +$('rate').value;
         speechSynthesis.speak(u);
-      } else interim += txt;
+        spoken[i] = done + pending.length;
+      }
+      if (fin) finalText = (finalText + ' ' + txt).slice(-300); else interim += txt;
     }
     $('cap').textContent = (finalText + ' ' + interim).trim();
   };
