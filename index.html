@@ -290,7 +290,9 @@ function meter() {
     bar.style.width = Math.max(0, Math.min(100, (db + 60) / 60 * 100)) + '%';
     bar.style.background = db > -3 ? 'var(--bad)' : db > -12 ? 'var(--warn)' : 'var(--ok)';
     const lat = Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000);
-    $('info').textContent = `En marche · délai de sortie ≈ ${lat} ms (hors micro) · limiteur ${nodes.limiter.reduction < -1 ? 'actif' : 'au repos'}`;
+    const mic = stream.getAudioTracks()[0]?.label || 'inconnu';
+    const bt = /bluetooth|headset|casque|shokz|open(run|fit)|hands|sco/i.test(mic);
+    $('info').textContent = `En marche · micro : ${mic}${bt ? ' ⚠ micro des écouteurs, son dégradé' : ''} · délai de sortie ≈ ${lat} ms · limiteur ${nodes.limiter.reduction < -1 ? 'actif' : 'au repos'}`;
     raf = requestAnimationFrame(tick);
   };
   tick();
@@ -331,12 +333,18 @@ function synthStart() {
     }
     $('cap').textContent = (finalText + ' ' + interim).trim();
   };
+  rec.onstart = () => { if (!finalText) $('cap').textContent = "J'écoute…"; };
   rec.onerror = e => {
+    if (!/no-speech|aborted|not-allowed|service-not-allowed|network/.test(e.error)) $('err').textContent = 'Reconnaissance vocale : erreur « ' + e.error + ' ».';
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { synthStop(); $('err').textContent = 'Accès au micro refusé pour la reconnaissance vocale.'; }
     else if (e.error === 'network') { synthStop(); $('err').textContent = 'La reconnaissance vocale a besoin d\'une connexion internet.'; }
   };
   rec.onend = () => { if (rec) try { rec.start(); } catch {} };   // Chrome s'arrête après chaque silence : on relance
-  rec.start();
+  // phrase de contrôle : si tu ne l'entends pas, c'est la voix de synthèse du téléphone qui manque
+  const hello = new SpeechSynthesisUtterance('Voix de synthèse activée'); hello.lang = 'fr-FR';
+  hello.onerror = e => { $('err').textContent = 'Voix de synthèse : erreur « ' + e.error + ' ».'; };
+  speechSynthesis.cancel(); speechSynthesis.speak(hello);
+  try { rec.start(); } catch (e) { $('err').textContent = 'Reconnaissance vocale : ' + e.message; }
   $('tts').classList.add('on'); $('tts').textContent = 'Arrêter la voix de synthèse';
 }
 $('tts').addEventListener('click', () => rec ? synthStop() : synthStart());
