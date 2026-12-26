@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amplificateur de voix</title>
+<style>
+  :root { --bg:#10151c; --card:#1a222d; --fg:#eef2f6; --mut:#9aa7b5; --acc:#3ea6ff; --ok:#35c46a; --warn:#ffb020; --bad:#ff5a5a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:17px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:520px; margin:0 auto; padding:16px; }
+  h1 { font-size:22px; margin:6px 0 14px; }
+  .card { background:var(--card); border-radius:14px; padding:14px 16px; margin-bottom:12px; }
+  label { display:flex; justify-content:space-between; color:var(--mut); font-size:15px; margin-bottom:4px; }
+  label b { color:var(--fg); font-weight:600; }
+  input[type=range] { width:100%; height:36px; accent-color:var(--acc); }
+  select { width:100%; padding:10px; font-size:16px; border-radius:8px; background:#0e141b; color:var(--fg); border:1px solid #2c3a4a; }
+  #go { width:100%; padding:20px; font-size:22px; font-weight:700; border:0; border-radius:14px; background:var(--ok); color:#04220f; }
+  #go.on { background:var(--bad); color:#fff; }
+  .seg { display:flex; gap:8px; }
+  .seg button { flex:1; padding:12px 4px; font-size:15px; border-radius:10px; border:1px solid #2c3a4a; background:#0e141b; color:var(--fg); }
+  .seg button.sel { background:var(--acc); color:#04121f; border-color:var(--acc); font-weight:700; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+  .row input[type=checkbox] { width:26px; height:26px; accent-color:var(--acc); }
+  #meter { height:14px; background:#0e141b; border-radius:7px; overflow:hidden; }
+  #bar { height:100%; width:0; background:var(--ok); transition:width .06s linear; }
+  #info { color:var(--mut); font-size:14px; margin-top:8px; min-height:20px; }
+  #err { color:var(--bad); font-size:15px; }
+  small { color:var(--mut); display:block; margin-top:6px; }
+  .eq { display:grid; grid-template-columns:repeat(6,1fr); gap:4px; text-align:center; font-size:12px; color:var(--mut); }
+  .eq input { writing-mode:vertical-lr; direction:rtl; width:36px; height:120px; margin:0 auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Amplificateur de voix</h1>
+
+  <button id="go">Démarrer</button>
+  <p id="err"></p>
+
+  <div class="card">
+    <div id="meter"><div id="bar"></div></div>
+    <div id="info">À l'arrêt. Branche tes écouteurs avant de démarrer.</div>
+  </div>
+
+  <div class="card">
+    <label>Volume <b id="volV">+6 dB</b></label>
+    <input id="vol" type="range" min="0" max="30" step="1" value="6">
+    <small>Monte progressivement. Un limiteur empêche les pics, mais un volume fort prolongé reste risqué pour l'oreille.</small>
+  </div>
+
+  <div class="card">
+    <label>Profil</label>
+    <div class="seg" id="presets">
+      <button data-p="voix" class="sel">Voix</button>
+      <button data-p="aigus">Aigus +</button>
+      <button data-p="neutre">Neutre</button>
+    </div>
+    <div class="eq" id="eq" style="margin-top:14px"></div>
+    <small>Réglage fin par fréquence (−10 à +25 dB). Avec un audiogramme, on pourra le caler précisément.</small>
+  </div>
+
+  <div class="card">
+    <div class="row"><span>Réduction du bruit ambiant</span><input id="ns" type="checkbox" checked></div>
+    <div class="row" style="margin-top:12px"><span>Couper les graves (vent, moteurs)</span><input id="hp" type="checkbox" checked></div>
+    <div class="row" style="margin-top:12px"><span>Niveler les voix faibles / fortes</span><input id="comp" type="checkbox" checked></div>
+  </div>
+
+  <div class="card">
+    <label>Micro utilisé</label>
+    <select id="mic"><option value="">Micro par défaut</option></select>
+    <small>Choisis le micro du téléphone, pas celui des écouteurs (son dégradé et sifflement).</small>
+  </div>
+</main>
+
+<script>
+const FREQS = [250, 500, 1000, 2000, 4000, 6000];
+const PRESETS = {
+  voix:   [0, 2, 5, 8, 8, 4],
+  aigus:  [0, 0, 4, 10, 15, 15],
+  neutre: [0, 0, 0, 0, 0, 0],
+};
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('amp.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('amp.' + k, JSON.stringify(v)); } catch {} },
+};
+
+let ctx, stream, nodes, raf, wakeLock;
+let eqGains = store.get('eq', PRESETS.voix.slice());
+
+// --- interface de l'égaliseur
+const eqBox = $('eq');
+FREQS.forEach((f, i) => {
+  const d = document.createElement('div');
+  d.innerHTML = `<input type="range" min="-10" max="25" step="1" value="${eqGains[i]}" aria-label="${f} Hz"><div>${f >= 1000 ? f / 1000 + 'k' : f}</div>`;
+  d.firstChild.addEventListener('input', e => { eqGains[i] = +e.target.value; markPreset(null); applyParams(); });
+  eqBox.appendChild(d);
+});
+function markPreset(name) {
+  document.querySelectorAll('#presets button').forEach(b => b.classList.toggle('sel', b.dataset.p === name));
+}
+$('presets').addEventListener('click', e => {
+  const p = e.target.dataset.p; if (!p) return;
+  eqGains = PRESETS[p].slice();
+  eqBox.querySelectorAll('input').forEach((s, i) => s.value = eqGains[i]);
+  markPreset(p); applyParams();
+});
+
+$('vol').value = store.get('vol', 6);
+['ns', 'hp', 'comp'].forEach(k => $(k).checked = store.get(k, true));
+
+function applyParams() {
+  const vol = +$('vol').value;
+  $('volV').textContent = '+' + vol + ' dB';
+  store.set('vol', vol); store.set('eq', eqGains);
+  ['ns', 'hp', 'comp'].forEach(k => store.set(k, $(k).checked));
+  if (!nodes) return;
+  const t = ctx.currentTime;
+  nodes.gain.gain.setTargetAtTime(Math.pow(10, vol / 20), t, 0.05);
+  nodes.eq.forEach((n, i) => n.gain.setTargetAtTime(eqGains[i], t, 0.05));
+  nodes.hp.frequency.setTargetAtTime($('hp').checked ? 150 : 20, t, 0.05);
+  nodes.comp.ratio.setTargetAtTime($('comp').checked ? 3 : 1, t, 0.05);
+}
+$('vol').addEventListener('input', applyParams);
+$('hp').addEventListener('change', applyParams);
+$('comp').addEventListener('change', applyParams);
+$('ns').addEventListener('change', () => { applyParams(); if (ctx) restart(); });
+$('mic').addEventListener('change', () => { if (ctx) restart(); });
+
+async function listMics() {
+  const sel = $('mic'), cur = sel.value;
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+  sel.innerHTML = '<option value="">Micro par défaut</option>' +
+    devs.map((d, i) => `<option value="${d.deviceId}">${d.label || 'Micro ' + (i + 1)}</option>`).join('');
+  sel.value = cur;
+}
+
+async function start() {
+  $('err').textContent = '';
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("Micro inaccessible : la page doit être ouverte en HTTPS dans Chrome.");
+  const dev = $('mic').value;
+  stream = await navigator.mediaDevices.getUserMedia({ audio: {
+    deviceId: dev ? { exact: dev } : undefined,
+    echoCancellation: false,          // sinon Android passe en mode « appel » et ajoute du délai
+    autoGainControl: false,
+    noiseSuppression: $('ns').checked,
+    channelCount: 1,
+  }});
+  ctx = new AudioContext({ latencyHint: 'interactive' });
+  await ctx.resume();
+
+  const src = ctx.createMediaStreamSource(stream);
+  const hp = new BiquadFilterNode(ctx, { type: 'highpass', frequency: 150, Q: 0.7 });
+  const eq = FREQS.map(f => new BiquadFilterNode(ctx, { type: 'peaking', frequency: f, Q: 1.1, gain: 0 }));
+  // compresseur : remonte les voix faibles sans faire exploser les voix fortes
+  const comp = new DynamicsCompressorNode(ctx, { threshold: -35, knee: 20, ratio: 3, attack: 0.005, release: 0.15 });
+  const gain = new GainNode(ctx, { gain: 1 });
+  // limiteur de sécurité : plafonne la sortie quel que soit le réglage
+  const limiter = new DynamicsCompressorNode(ctx, { threshold: -6, knee: 0, ratio: 20, attack: 0.001, release: 0.08 });
+  // plafond absolu : écrêtage doux, la sortie ne dépasse jamais 0,9 de la pleine échelle
+  const curve = new Float32Array(2049);
+  for (let i = 0; i < 2049; i++) { const x = i / 1024 - 1; curve[i] = 0.9 * Math.tanh(1.5 * x) / Math.tanh(1.5); }
+  const ceiling = new WaveShaperNode(ctx, { curve, oversample: '2x' });
+  const analyser = new AnalyserNode(ctx, { fftSize: 1024 });
+
+  let n = src.connect(hp);
+  eq.forEach(e => n = n.connect(e));
+  n.connect(comp).connect(gain).connect(limiter).connect(ceiling).connect(ctx.destination);
+  ceiling.connect(analyser);
+  nodes = { hp, eq, comp, gain, limiter, analyser };
+  applyParams();
+
+  $('go').textContent = 'Arrêter'; $('go').classList.add('on');
+  listMics();
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+  meter();
+}
+
+function meter() {
+  const buf = new Float32Array(nodes.analyser.fftSize);
+  const tick = () => {
+    if (!nodes) return;
+    nodes.analyser.getFloatTimeDomainData(buf);
+    let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v));
+    const db = 20 * Math.log10(peak || 1e-6);
+    const bar = $('bar');
+    bar.style.width = Math.max(0, Math.min(100, (db + 60) / 60 * 100)) + '%';
+    bar.style.background = db > -3 ? 'var(--bad)' : db > -12 ? 'var(--warn)' : 'var(--ok)';
+    const lat = Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000);
+    $('info').textContent = `En marche · délai de sortie ≈ ${lat} ms (hors micro) · limiteur ${nodes.limiter.reduction < -1 ? 'actif' : 'au repos'}`;
+    raf = requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+function stop() {
+  cancelAnimationFrame(raf);
+  stream?.getTracks().forEach(t => t.stop());
+  ctx?.close();
+  wakeLock?.release?.();
+  ctx = stream = nodes = wakeLock = null;
+  $('go').textContent = 'Démarrer'; $('go').classList.remove('on');
+  $('bar').style.width = '0';
+  $('info').textContent = "À l'arrêt.";
+}
+async function restart() { stop(); try { await start(); } catch (e) { fail(e); } }
+function fail(e) {
+  stop();
+  $('err').textContent = e.name === 'NotAllowedError' ? "Accès au micro refusé : autorise-le dans les réglages du site."
+    : e.name === 'NotFoundError' || e.name === 'OverconstrainedError' ? "Micro introuvable : choisis « Micro par défaut »."
+    : e.message;
+}
+$('go').addEventListener('click', async () => { if (ctx) return stop(); try { await start(); } catch (e) { fail(e); } });
+// l'écran qui se rallume : reprendre le verrou d'écran
+document.addEventListener('visibilitychange', async () => {
+  if (ctx && document.visibilityState === 'visible') { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} }
+});
+markPreset(Object.keys(PRESETS).find(p => PRESETS[p].join() === eqGains.join()) || null);
+applyParams();
+</script>
+</body>
+</html>
