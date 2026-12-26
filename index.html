@@ -78,6 +78,13 @@
       <option value="off">Désactivé</option>
     </select>
     <small>Si le son hache ou se coupe en mode Fort, passe en Léger.</small>
+    <div id="mix">
+      <label style="margin-top:14px">Niveau de la voix <b id="voiceV">0 dB</b></label>
+      <input id="voice" type="range" min="-12" max="12" step="1" value="0">
+      <label>Niveau des autres sons <b id="ambV">−12 dB</b></label>
+      <input id="amb" type="range" min="-40" max="6" step="1" value="-12">
+      <small>Tout à gauche, les autres sons sont coupés. En remettre un peu sous la voix rend le son plus naturel et moins métallique.</small>
+    </div>
     <div class="row" style="margin-top:12px"><span>Couper les graves (vent, moteurs)</span><input id="hp" type="checkbox" checked></div>
     <div class="row" style="margin-top:12px"><span>Niveler les voix faibles / fortes</span><input id="comp" type="checkbox" checked></div>
   </div>
@@ -136,6 +143,8 @@ $('vol').value = store.get('vol', 6);
 ['hp', 'comp'].forEach(k => $(k).checked = store.get(k, true));
 $('ns').value = store.get('nsMode', 'fort');
 $('soft').value = store.get('soft', 4);
+$('voice').value = store.get('voice', 0);
+$('amb').value = store.get('amb', -12);
 $('rate').value = store.get('rate', 1.1);
 
 function applyParams() {
@@ -143,6 +152,11 @@ function applyParams() {
   const soft = +$('soft').value;
   $('volV').textContent = '+' + vol + ' dB'; $('softV').textContent = soft; $('rateV').textContent = $('rate').value;
   store.set('vol', vol); store.set('eq', eqGains); store.set('soft', soft);
+  const voice = +$('voice').value, amb = +$('amb').value, ai = /fort|leger/.test($('ns').value);
+  $('voiceV').textContent = (voice > 0 ? '+' : '') + voice + ' dB';
+  $('ambV').textContent = amb <= -40 ? 'coupés' : (amb > 0 ? '+' : '') + amb + ' dB';
+  $('mix').style.display = ai ? '' : 'none';
+  store.set('voice', voice); store.set('amb', amb);
   store.set('nsMode', $('ns').value); store.set('rate', +$('rate').value);
   ['hp', 'comp'].forEach(k => store.set(k, $(k).checked));
   if (!nodes) return;
@@ -151,10 +165,14 @@ function applyParams() {
   nodes.eq.forEach((n, i) => n.gain.setTargetAtTime(eqGains[i], t, 0.05));
   nodes.hp.frequency.setTargetAtTime($('hp').checked ? 150 : 20, t, 0.05);
   nodes.comps.forEach((c, i) => c.ratio.setTargetAtTime($('comp').checked ? RATIOS[i] : 1, t, 0.05));
+  if (nodes.gVoice) {
+    nodes.gVoice.gain.setTargetAtTime(Math.pow(10, voice / 20), t, 0.05);
+    nodes.gAmb.gain.setTargetAtTime(amb <= -40 ? 0 : Math.pow(10, amb / 20), t, 0.05);
+  }
   nodes.shelf.gain.setTargetAtTime(-1.5 * soft, t, 0.05);
   nodes.lp.frequency.setTargetAtTime(12000 - 500 * soft, t, 0.05);
 }
-['vol', 'soft', 'rate'].forEach(k => $(k).addEventListener('input', applyParams));
+['vol', 'soft', 'rate', 'voice', 'amb'].forEach(k => $(k).addEventListener('input', applyParams));
 $('hp').addEventListener('change', applyParams);
 $('comp').addEventListener('change', applyParams);
 $('ns').addEventListener('change', () => { applyParams(); if (ctx) restart(); });
@@ -169,6 +187,7 @@ async function listMics() {
   sel.value = cur;
 }
 
+const DN_DELAY = { leger: 992, fort: 1530 };   // retard de chaque IA, en échantillons à 48 kHz
 const RATIOS = [1.5, 2.2, 3];   // compression par bande : graves, médiums, aigus
 
 // nettoyage neuronal de la voix (RNNoise = léger, GTCRN = reconstruction plus poussée)
@@ -200,10 +219,21 @@ async function start() {
   await ctx.resume();
 
   const src = ctx.createMediaStreamSource(stream);
-  let n = src;
+  let n = src, gVoice, gAmb;
   const mode = $('ns').value;
   if (mode === 'leger' || mode === 'fort') {
-    try { const dn = await denoiser(mode); n = src.connect(dn); }
+    try {
+      const dn = await denoiser(mode);
+      src.connect(dn);
+      // « autres sons » = son d'origine, retardé du temps de calcul de l'IA (mesuré), moins la voix isolée
+      const dry = new DelayNode(ctx, { delayTime: DN_DELAY[mode] / 48000, maxDelayTime: 0.1 });
+      const inv = new GainNode(ctx, { gain: -1 });
+      gVoice = new GainNode(ctx, { gain: 1 }); gAmb = new GainNode(ctx, { gain: 0.25 });
+      const mix = new GainNode(ctx, { gain: 1 });
+      dn.connect(gVoice).connect(mix);
+      src.connect(dry).connect(gAmb); dn.connect(inv).connect(gAmb); gAmb.connect(mix);
+      n = mix;
+    }
     catch (e) { $('err').textContent = "Nettoyage par IA indisponible (" + e.message + ") : le son n'est pas nettoyé."; }
   }
   const bq = (type, frequency) => new BiquadFilterNode(ctx, { type, frequency, Q: 0.707 });
@@ -216,7 +246,7 @@ async function start() {
   // nivelée séparément, donc un bruit grave fort n'écrase plus les consonnes aiguës
   const shelf = new BiquadFilterNode(ctx, { type: 'highshelf', frequency: 4500, gain: 0 });
   const split = [
-    [bq('lowpass', 700), bq('lowpass', 700)],
+    [bq('lowpass', 700), bq('lowpass', 700), bq('allpass', 3000)],
     [bq('highpass', 700), bq('highpass', 700), bq('lowpass', 3000), bq('lowpass', 3000)],
     [bq('highpass', 3000), bq('highpass', 3000)],
   ];
@@ -240,7 +270,7 @@ async function start() {
   const analyser = new AnalyserNode(ctx, { fftSize: 1024 });
   shelf.connect(lp).connect(gain).connect(limiter).connect(ceiling).connect(ctx.destination);
   ceiling.connect(analyser);
-  nodes = { hp, eq, comps, shelf, lp, gain, limiter, analyser };
+  nodes = { hp, eq, comps, shelf, lp, gain, limiter, analyser, gVoice, gAmb };
   applyParams();
 
   $('go').textContent = 'Arrêter'; $('go').classList.add('on');
